@@ -1,10 +1,20 @@
+import { createChecker, findDraftForAction, isContentType, isDocumentId } from './permissions.js';
+
+const NOT_PERMITTED = 'Not found or not permitted';
+
 export default {
   // Fetch documents with all relations populated
   async getPopulated(ctx) {
-    const { contentType, documentIds } = ctx.request.body;
+    const { contentType, documentIds } = ctx.request.body ?? {};
 
-    if (!contentType || !documentIds || !Array.isArray(documentIds)) {
+    if (!isContentType(contentType) || !Array.isArray(documentIds) || !documentIds.every(isDocumentId)) {
       return ctx.badRequest('Missing or invalid contentType or documentIds');
+    }
+
+    const checker = createChecker(ctx, contentType);
+
+    if (checker.cannot.read()) {
+      return ctx.forbidden();
     }
 
     try {
@@ -12,13 +22,19 @@ export default {
 
       for (const docId of documentIds) {
         try {
+          const permissionDocument = await findDraftForAction(checker, contentType, docId, 'read');
+
+          if (!permissionDocument || checker.cannot.read(permissionDocument)) {
+            continue;
+          }
+
           const doc = await strapi.documents(contentType).findOne({
             documentId: docId,
             populate: '*',
           });
 
           if (doc) {
-            results.push(doc);
+            results.push(await checker.sanitizeOutput(doc));
           }
         } catch (error) {
           console.error(`[BULK-EDITOR] Failed to fetch ${docId}:`, error.message);
@@ -31,15 +47,21 @@ export default {
       });
     } catch (error) {
       console.error('[BULK-EDITOR] Fatal error:', error);
-      return ctx.internalServerError('Failed to fetch documents', { error: error.message });
+      return ctx.internalServerError('Failed to fetch documents');
     }
   },
 
   async bulkUpdate(ctx) {
-    const { contentType, updates, publish } = ctx.request.body;
+    const { contentType, updates, publish } = ctx.request.body ?? {};
 
-    if (!contentType || !updates || !Array.isArray(updates)) {
+    if (!isContentType(contentType) || !Array.isArray(updates)) {
       return ctx.badRequest('Missing or invalid contentType or updates');
+    }
+
+    const checker = createChecker(ctx, contentType);
+
+    if (checker.cannot.update() || (publish && checker.cannot.publish())) {
+      return ctx.forbidden();
     }
 
     try {
@@ -56,10 +78,17 @@ export default {
 
       // Process each update
       for (const update of updates) {
-        const { id, data } = update;
+        const { id, data } = update ?? {};
 
-        if (!id || !data) {
-          results.push({ id, success: false, error: 'Missing id or data' });
+        if (!isDocumentId(id) || !data || typeof data !== 'object' || Array.isArray(data)) {
+          results.push({ id, success: false, error: 'Missing or invalid id or data' });
+          continue;
+        }
+
+        const existing = await findDraftForAction(checker, contentType, id, 'update');
+
+        if (!existing || checker.cannot.update(existing) || (publish && checker.cannot.publish(existing))) {
+          results.push({ id, success: false, error: NOT_PERMITTED });
           continue;
         }
 
@@ -78,6 +107,11 @@ export default {
 
               // Remove from this update - we'll handle it separately
               delete transformedData[name];
+
+              // The admin must be allowed to edit this field here; the owning side is checked later
+              if (checker.cannot.update(existing, name)) {
+                return;
+              }
 
               // Schedule update on the owning side (target content type)
               if (value !== null && value !== undefined && value !== '') {
@@ -110,9 +144,13 @@ export default {
         });
 
         try {
+          // Keep only the fields this admin may edit, as the content manager does
+          const permittedData = await checker.sanitizeUpdateInput(existing)(transformedData);
+          permittedData.updatedBy = ctx.state.user.id;
+
           const updateOptions = {
             documentId: id,
-            data: transformedData,
+            data: permittedData,
             populate: '*',
           };
 
@@ -121,7 +159,7 @@ export default {
           }
 
           const updated = await strapi.documents(contentType).update(updateOptions);
-          results.push({ id, success: true, data: updated });
+          results.push({ id, success: true, data: await checker.sanitizeOutput(updated) });
         } catch (error) {
           console.error(`[BULK-EDITOR] Update failed for ${id}:`, error.message);
           results.push({ id, success: false, error: error.message });
@@ -131,6 +169,8 @@ export default {
       // Update mappedBy relations from the owning side
       if (mappedByUpdates.size > 0) {
         for (const [targetContentType, targetUpdates] of mappedByUpdates.entries()) {
+          const targetChecker = createChecker(ctx, targetContentType);
+
           for (const [targetDocId, updates] of targetUpdates.entries()) {
             // Group updates by field name to accumulate all IDs
             const fieldToIds = new Map();
@@ -148,9 +188,19 @@ export default {
             }
 
             try {
+              const target = await findDraftForAction(targetChecker, targetContentType, targetDocId, 'update');
+
+              if (!target || targetChecker.cannot.update(target)) {
+                console.error(`[BULK-EDITOR] Skipped ${targetContentType}/${targetDocId}: ${NOT_PERMITTED}`);
+                continue;
+              }
+
+              const permittedData = await targetChecker.sanitizeUpdateInput(target)(updateData);
+              permittedData.updatedBy = ctx.state.user.id;
+
               await strapi.documents(targetContentType).update({
                 documentId: targetDocId,
-                data: updateData,
+                data: permittedData,
               });
             } catch (error) {
               console.error(`[BULK-EDITOR] Failed to update ${targetContentType}/${targetDocId}:`, error.message);
@@ -165,7 +215,7 @@ export default {
       });
     } catch (error) {
       console.error('[BULK-EDITOR] Fatal error:', error);
-      return ctx.internalServerError('Bulk update failed', { error: error.message });
+      return ctx.internalServerError('Bulk update failed');
     }
   },
 };
