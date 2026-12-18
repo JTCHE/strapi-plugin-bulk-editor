@@ -1,6 +1,6 @@
 {
   "name": "strapi-plugin-bulk-editor",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "Bulk edit Strapi entries in a spreadsheet-like interface",
   "license": "MIT",
   "author": "John Chedeville <hi@jchd.me>",
